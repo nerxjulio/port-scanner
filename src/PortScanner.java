@@ -1,8 +1,10 @@
 import java.io.FileWriter;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.net.ConnectException;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
@@ -13,18 +15,22 @@ import java.util.Map;
 import java.util.Scanner;
 import java.util.Set;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Scanner de ports TCP multithreadé.
  *
  * Fonctionnalités :
- *  - Scan d'une plage d'IPs et d'une plage de ports en parallèle (ExecutorService)
+ *  - Scan d'une plage d'IPs et d'une plage (ou d'une liste) de ports en parallèle (ExecutorService)
+ *  - Préréglage "ports courants" pour un scan rapide sans taper de plage
+ *  - Distinction fermé (connexion refusée) / filtré (aucune réponse, probable pare-feu)
  *  - Détection de bannière (passive, + sonde HTTP active pour les ports web)
  *  - Reconnaissance des services connus (22 -> SSH, 80 -> HTTP, ...)
+ *  - Ordre de scan aléatoire (évite un balayage strictement séquentiel)
  *  - Timeout et nombre de threads configurables, avec validation des saisies
  *  - Confirmation demandée avant un scan très volumineux (garde-fou)
- *  - Export CSV horodaté
+ *  - Export CSV ou JSON horodaté
  *  - Mode interactif (prompts) ou mode ligne de commande pour scripter les scans
  *  - Sortie colorée dans un terminal (désactivée automatiquement si redirigée)
  */
@@ -49,19 +55,24 @@ public class PortScanner {
             Map.entry(27017, "MongoDB")
     );
 
+    // Préréglage "scan rapide" : les ports des services connus, triés
+    private static final List<Integer> PORTS_COURANTS = SERVICES_CONNUS.keySet().stream().sorted().toList();
+
     // Couleurs ANSI : désactivées automatiquement si la sortie est redirigée/pipée
     private static final boolean COULEURS = System.console() != null;
+
+    enum EtatPort { OUVERT, FERME, FILTRE }
 
     static class ScanResult {
         String host;
         int port;
-        boolean open;
+        EtatPort etat;
         String banniere;
 
-        ScanResult(String host, int port, boolean open, String banniere) {
+        ScanResult(String host, int port, EtatPort etat, String banniere) {
             this.host = host;
             this.port = port;
-            this.open = open;
+            this.etat = etat;
             this.banniere = banniere;
         }
 
@@ -75,12 +86,11 @@ public class PortScanner {
         List<String> hosts;
         String ipDepart;
         String ipFin;
-        int startPort;
-        int endPort;
+        List<Integer> ports;
         int nbThreads;
         int timeoutMs;
-        boolean exportCsv;
-        String csvFilename; // null -> nom généré automatiquement
+        String exportFormat;   // "csv", "json" ou null (pas d'export)
+        String exportFilename; // null -> nom généré automatiquement
     }
 
     public static void main(String[] args) throws InterruptedException {
@@ -93,7 +103,7 @@ public class PortScanner {
 
         // Si l'utilisateur interrompt un scan long (Ctrl+C), on prévient plutôt que de couper sec
         // (le flag évite que ce message s'affiche aussi lors d'une sortie normale du programme)
-        java.util.concurrent.atomic.AtomicBoolean scanEnCours = new java.util.concurrent.atomic.AtomicBoolean(true);
+        AtomicBoolean scanEnCours = new AtomicBoolean(true);
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             if (scanEnCours.get()) {
                 System.out.println("\n" + jaune("Scan interrompu par l'utilisateur."));
@@ -101,7 +111,7 @@ public class PortScanner {
         }));
 
         long debut = System.currentTimeMillis();
-        List<ScanResult> resultats = scanner(cfg.hosts, cfg.startPort, cfg.endPort, cfg.nbThreads, cfg.timeoutMs);
+        List<ScanResult> resultats = scanner(cfg.hosts, cfg.ports, cfg.nbThreads, cfg.timeoutMs);
         long duree = System.currentTimeMillis() - debut;
         scanEnCours.set(false);
 
@@ -112,9 +122,13 @@ public class PortScanner {
 
         afficherResultats(resultats, cfg, duree);
 
-        if (cfg.exportCsv) {
-            String nomFichier = cfg.csvFilename != null ? cfg.csvFilename : nomFichierParDefaut(cfg);
-            exporterCSV(resultats, nomFichier);
+        if (cfg.exportFormat != null) {
+            String nomFichier = cfg.exportFilename != null ? cfg.exportFilename : nomFichierParDefaut(cfg, cfg.exportFormat);
+            if (cfg.exportFormat.equals("json")) {
+                exporterJSON(resultats, nomFichier);
+            } else {
+                exporterCSV(resultats, nomFichier);
+            }
         }
     }
 
@@ -140,16 +154,25 @@ public class PortScanner {
         cfg.hosts = genererPlageIP(ipDepart, ipFin);
         System.out.println(cfg.hosts.size() + " adresse(s) IP à scanner.");
 
-        cfg.startPort = lireEntier(sc, "Port de départ : ", PORT_MIN, PORT_MAX);
-        cfg.endPort = lireEntier(sc, "Port de fin : ", PORT_MIN, PORT_MAX);
-        if (cfg.endPort < cfg.startPort) {
-            int tmp = cfg.startPort;
-            cfg.startPort = cfg.endPort;
-            cfg.endPort = tmp;
-            System.out.println(jaune("Ports inversés, je les ai remis dans l'ordre."));
+        System.out.println("Sélection des ports :");
+        System.out.println("  1) Ports courants (" + PORTS_COURANTS.size() + " ports usuels : 21, 22, 80, 443, 3306, ...) — rapide");
+        System.out.println("  2) Plage personnalisée");
+        int choixPorts = lireEntier(sc, "Choix (1 ou 2) : ", 1, 2);
+        if (choixPorts == 1) {
+            cfg.ports = PORTS_COURANTS;
+        } else {
+            int startPort = lireEntier(sc, "Port de départ : ", PORT_MIN, PORT_MAX);
+            int endPort = lireEntier(sc, "Port de fin : ", PORT_MIN, PORT_MAX);
+            if (endPort < startPort) {
+                int tmp = startPort;
+                startPort = endPort;
+                endPort = tmp;
+                System.out.println(jaune("Ports inversés, je les ai remis dans l'ordre."));
+            }
+            cfg.ports = genererPlagePorts(startPort, endPort);
         }
 
-        long combinaisons = (long) cfg.hosts.size() * (cfg.endPort - cfg.startPort + 1);
+        long combinaisons = (long) cfg.hosts.size() * cfg.ports.size();
         if (combinaisons > SEUIL_CONFIRMATION) {
             System.out.println(jaune("Attention : " + combinaisons + " combinaisons IP x port à scanner, "
                     + "cela peut être long."));
@@ -166,19 +189,20 @@ public class PortScanner {
         }
         cfg.timeoutMs = lireEntier(sc, "Timeout par port en ms (ex: 300) : ", 1, 60_000);
 
-        System.out.print("Exporter en CSV ? (o/n) : ");
-        cfg.exportCsv = sc.nextLine().trim().equalsIgnoreCase("o");
-        if (cfg.exportCsv) {
+        System.out.print("Exporter les résultats ? (n / csv / json) : ");
+        String format = sc.nextLine().trim().toLowerCase();
+        if (format.equals("csv") || format.equals("json")) {
+            cfg.exportFormat = format;
             System.out.print("Nom du fichier (Entrée = nom automatique) : ");
             String nom = sc.nextLine().trim();
-            cfg.csvFilename = nom.isEmpty() ? null : nom;
+            cfg.exportFilename = nom.isEmpty() ? null : nom;
         }
 
         return cfg;
     }
 
     // ---------- Configuration : mode ligne de commande (scriptable) ----------
-    // Usage : java PortScanner <ipDepart> <ipFin> <portDepart> <portFin> <nbThreads> <timeoutMs> [fichier.csv]
+    // Usage : java PortScanner <ipDepart> <ipFin> <portDepart> <portFin> <nbThreads> <timeoutMs> [fichier.csv|fichier.json]
 
     static Config configDepuisArgs(String[] args) {
         try {
@@ -217,19 +241,20 @@ public class PortScanner {
             cfg.ipDepart = ipDepart;
             cfg.ipFin = ipFin;
             cfg.hosts = genererPlageIP(ipDepart, ipFin);
-            cfg.startPort = startPort;
-            cfg.endPort = endPort;
+            cfg.ports = genererPlagePorts(startPort, endPort);
             cfg.nbThreads = nbThreads;
             cfg.timeoutMs = timeoutMs;
-            cfg.exportCsv = args.length >= 7;
-            cfg.csvFilename = args.length >= 7 ? args[6] : null;
+            if (args.length >= 7) {
+                cfg.exportFilename = args[6];
+                cfg.exportFormat = args[6].toLowerCase().endsWith(".json") ? "json" : "csv";
+            }
 
             System.out.println(cfg.hosts.size() + " adresse(s) IP à scanner (mode ligne de commande).");
             return cfg;
 
         } catch (NumberFormatException e) {
             System.err.println(rouge("Arguments invalides. Usage :"));
-            System.err.println("java PortScanner <ipDepart> <ipFin> <portDepart> <portFin> <nbThreads> <timeoutMs> [fichier.csv]");
+            System.err.println("java PortScanner <ipDepart> <ipFin> <portDepart> <portFin> <nbThreads> <timeoutMs> [fichier.csv|fichier.json]");
             return null;
         }
     }
@@ -300,6 +325,14 @@ public class PortScanner {
         return ips;
     }
 
+    static List<Integer> genererPlagePorts(int startPort, int endPort) {
+        List<Integer> ports = new ArrayList<>();
+        for (int p = startPort; p <= endPort; p++) {
+            ports.add(p);
+        }
+        return ports;
+    }
+
     static long ipVersEntier(String ip) {
         String[] parts = ip.split("\\.");
         long resultat = 0;
@@ -319,22 +352,26 @@ public class PortScanner {
     // ---------- Scan ----------
 
     /**
-     * Lance le scan en parallèle sur la plage [startPort, endPort] pour tous les hosts.
+     * Lance le scan en parallèle pour tous les hosts x ports.
      * Utilise un pool de threads fixe pour ne pas surcharger le système
      * (contrairement à créer un Thread par port, qui serait catastrophique
      * sur une plage de 65535 ports).
      */
-    static List<ScanResult> scanner(List<String> hosts, int startPort, int endPort,
+    static List<ScanResult> scanner(List<String> hosts, List<Integer> ports,
                                      int nbThreads, int timeoutMs) throws InterruptedException {
 
         ExecutorService pool = Executors.newFixedThreadPool(nbThreads);
         List<Future<ScanResult>> futures = new ArrayList<>();
         AtomicInteger compteur = new AtomicInteger(0);
-        int totalPorts = endPort - startPort + 1;
-        long totalCombinaisons = (long) hosts.size() * totalPorts;
+        long totalCombinaisons = (long) hosts.size() * ports.size();
+
+        // Ordre aléatoire : évite un balayage strictement séquentiel port par port,
+        // plus proche d'un scan réel et moins trivialement reconnaissable.
+        List<Integer> ordrePorts = new ArrayList<>(ports);
+        Collections.shuffle(ordrePorts);
 
         for (String host : hosts) {
-            for (int port = startPort; port <= endPort; port++) {
+            for (int port : ordrePorts) {
                 final int p = port;
                 final String h = host;
                 futures.add(pool.submit(() -> {
@@ -366,10 +403,11 @@ public class PortScanner {
     }
 
     /**
-     * Teste un port unique. Si ouvert, tente en plus de lire une bannière passive
-     * (les premiers octets envoyés spontanément par le service, ex: version SSH/FTP).
-     * Si rien n'arrive et que le port est un port HTTP connu, on envoie une requête
-     * HEAD minimale pour tenter de récupérer l'en-tête "Server".
+     * Teste un port unique.
+     * - OUVERT : la connexion TCP réussit ; on tente en plus de lire une bannière passive,
+     *   puis une sonde HTTP active si le port est un port web connu et n'a rien dit.
+     * - FERME : le système distant a activement refusé la connexion (RST) -> rien n'écoute.
+     * - FILTRE : aucune réponse dans le délai imparti -> probablement bloqué par un pare-feu.
      */
     static ScanResult scannerUnPort(String host, int port, int timeoutMs) {
         try (Socket socket = new Socket()) {
@@ -381,11 +419,31 @@ public class PortScanner {
                 banniere = sonderHttp(socket, host);
             }
 
-            return new ScanResult(host, port, true, banniere);
+            return new ScanResult(host, port, EtatPort.OUVERT, nettoyerBanniere(banniere));
 
+        } catch (ConnectException e) {
+            return new ScanResult(host, port, EtatPort.FERME, null);
+        } catch (SocketTimeoutException e) {
+            return new ScanResult(host, port, EtatPort.FILTRE, null);
         } catch (IOException e) {
-            return new ScanResult(host, port, false, null);
+            return new ScanResult(host, port, EtatPort.FERME, null);
         }
+    }
+
+    /**
+     * Beaucoup de services binaires (ex: le handshake MySQL) renvoient des octets de contrôle
+     * bruts dans leurs premiers octets. On les retire pour garder un affichage lisible et un
+     * export CSV/JSON valide (des caractères de contrôle non échappés cassent le JSON).
+     */
+    static String nettoyerBanniere(String s) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c >= 0x20 && c != 0x7F) {
+                sb.append(c);
+            }
+        }
+        return sb.toString().trim();
     }
 
     static String lireBanniere(Socket socket) {
@@ -445,20 +503,25 @@ public class PortScanner {
 
     static void afficherResultats(List<ScanResult> resultats, Config cfg, long dureeMs) {
         System.out.println("\n" + gras("=== Résultats ==="));
-        int nbOuverts = 0;
+        int nbOuverts = 0, nbFermes = 0, nbFiltres = 0;
         for (ScanResult r : resultats) {
-            if (r.open) {
-                nbOuverts++;
-                String service = r.service().isEmpty() ? "" : " (" + r.service() + ")";
-                String info = (r.banniere != null && !r.banniere.isEmpty()) ? " -> " + r.banniere : "";
-                System.out.println(r.host + " : port " + vert(String.valueOf(r.port)) + service + " " + vert("OUVERT") + info);
+            switch (r.etat) {
+                case OUVERT -> {
+                    nbOuverts++;
+                    String service = r.service().isEmpty() ? "" : " (" + r.service() + ")";
+                    String info = (r.banniere != null && !r.banniere.isEmpty()) ? " -> " + r.banniere : "";
+                    System.out.println(r.host + " : port " + vert(String.valueOf(r.port)) + service + " " + vert("OUVERT") + info);
+                }
+                case FERME -> nbFermes++;
+                case FILTRE -> nbFiltres++;
             }
         }
 
-        long totalCombinaisons = (long) cfg.hosts.size() * (cfg.endPort - cfg.startPort + 1);
+        long totalCombinaisons = (long) cfg.hosts.size() * cfg.ports.size();
         double portsParSeconde = dureeMs > 0 ? (totalCombinaisons * 1000.0 / dureeMs) : totalCombinaisons;
 
-        System.out.println("\n" + nbOuverts + " port(s) ouvert(s) sur " + totalCombinaisons + " combinaisons scannées.");
+        System.out.println("\n" + nbOuverts + " ouvert(s), " + nbFermes + " fermé(s), " + nbFiltres
+                + " filtré(s) sur " + totalCombinaisons + " combinaisons scannées.");
         System.out.println("Temps total : " + formaterDuree(dureeMs) + " (~" + Math.round(portsParSeconde) + " ports/s)");
     }
 
@@ -472,20 +535,20 @@ public class PortScanner {
         return min > 0 ? (min + "m " + sec + "s") : (sec + "." + (ms % 1000) / 100 + "s");
     }
 
-    static String nomFichierParDefaut(Config cfg) {
+    static String nomFichierParDefaut(Config cfg, String format) {
         String base = "scan_" + cfg.ipDepart.replace('.', '_');
         if (!cfg.ipDepart.equals(cfg.ipFin)) {
             base += "_a_" + cfg.ipFin.replace('.', '_');
         }
         String horodatage = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss"));
-        return base + "_" + horodatage + ".csv";
+        return base + "_" + horodatage + "." + format;
     }
 
     static void exporterCSV(List<ScanResult> resultats, String nomFichier) {
         try (FileWriter writer = new FileWriter(nomFichier)) {
             writer.write("ip,port,service,statut,banniere\n");
             for (ScanResult r : resultats) {
-                if (r.open) {
+                if (r.etat == EtatPort.OUVERT) {
                     String b = r.banniere == null ? "" : r.banniere.replace(",", ";");
                     writer.write(r.host + "," + r.port + "," + r.service() + ",OUVERT," + b + "\n");
                 }
@@ -494,6 +557,39 @@ public class PortScanner {
         } catch (IOException e) {
             System.out.println(rouge("Erreur lors de l'export CSV : " + e.getMessage()));
         }
+    }
+
+    static void exporterJSON(List<ScanResult> resultats, String nomFichier) {
+        StringBuilder sb = new StringBuilder("[\n");
+        boolean premier = true;
+        for (ScanResult r : resultats) {
+            if (r.etat != EtatPort.OUVERT) {
+                continue;
+            }
+            if (!premier) {
+                sb.append(",\n");
+            }
+            premier = false;
+            String b = r.banniere == null ? "" : r.banniere;
+            sb.append("  {\"ip\": \"").append(r.host)
+              .append("\", \"port\": ").append(r.port)
+              .append(", \"service\": \"").append(r.service())
+              .append("\", \"statut\": \"OUVERT\", \"banniere\": \"").append(echapperJson(b))
+              .append("\"}");
+        }
+        sb.append(premier ? "]" : "\n]");
+
+        try (FileWriter writer = new FileWriter(nomFichier)) {
+            writer.write(sb.toString());
+            System.out.println("Résultats exportés dans : " + nomFichier);
+        } catch (IOException e) {
+            System.out.println(rouge("Erreur lors de l'export JSON : " + e.getMessage()));
+        }
+    }
+
+    static String echapperJson(String s) {
+        return s.replace("\\", "\\\\").replace("\"", "\\\"")
+                .replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t");
     }
 
     // ---------- Divers ----------

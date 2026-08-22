@@ -5,15 +5,23 @@ Scanner de ports TCP multithreadé (= utilise plusieurs fils d'exécution en par
 ## Fonctionnalités
 - Scan d'une plage d'IPs (ex: 192.168.1.1 → 192.168.1.254)
 - Scan d'une plage de ports en parallèle via `ExecutorService` (= gestionnaire de threads Java)
-- Détection de bannière (= essaie de lire ce que le service derrière le port renvoie)
-- Timeout configurable
-- Export des résultats en CSV
-- Barre de progression dans la console
+- Détection de bannière passive (SSH, FTP, SMTP, ...) **et sonde HTTP active** : si un port web ne dit rien spontanément, le scanner envoie une requête `HEAD /` minimale pour récupérer l'en-tête `Server`
+- Reconnaissance des services connus (22 → SSH, 80 → HTTP, 3306 → MySQL, ...)
+- Validation des saisies (IP, ports, threads, timeout) avec re-demande en cas d'erreur au lieu de planter
+- Garde-fou : confirmation demandée avant de lancer un scan de plus de 200 000 combinaisons IP × port
+- Timeout et nombre de threads configurables
+- Export CSV horodaté (nom généré automatiquement pour ne jamais écraser un scan précédent)
+- Barre de progression dans la console (rafraîchie sans spammer le terminal sur les gros scans)
+- Sortie colorée dans un terminal interactif (désactivée automatiquement si la sortie est redirigée/pipée)
+- **Mode ligne de commande** pour scripter des scans sans passer par les prompts interactifs
+- Message d'avertissement si Ctrl+C interrompt un scan en cours
 
 ## Prérequis
 - Java 17+
 
 ## Compiler et lancer
+
+### Mode interactif
 ```bash
 cd src
 javac PortScanner.java
@@ -23,15 +31,30 @@ java PortScanner
 Le programme demande :
 - IP de départ (ex: `192.168.1.1`)
 - IP de fin (ex: `192.168.1.254`)
-- Plage de ports à scanner (ex: `1-1024`)
-- Timeout en ms (ex: `200`)
-- Nombre de threads (ex: `100`)
+- Port de départ / port de fin (ex: `1` → `1024`)
+- Nombre de threads (ex: `200`)
+- Timeout par port en ms (ex: `300`)
+- Export CSV (o/n), avec possibilité de choisir le nom du fichier
+
+### Mode ligne de commande (scriptable)
+```bash
+java PortScanner <ipDepart> <ipFin> <portDepart> <portFin> <nbThreads> <timeoutMs> [fichier.csv]
+```
+
+Exemple :
+```bash
+java PortScanner 192.168.1.1 192.168.1.254 1 1024 200 300 scan_reseau.csv
+```
 
 ## Exemple de sortie
 ```
-[OUVERT] 192.168.1.1:80 — Apache/2.4.41
-[OUVERT] 192.168.1.1:22 — SSH-2.0-OpenSSH_8.2
-Résultats exportés → scan_192_168_1_1.csv
+=== Résultats ===
+192.168.1.1 : port 22 (SSH) OUVERT -> SSH-2.0-OpenSSH_8.2
+192.168.1.1 : port 80 (HTTP) OUVERT -> Server: Apache/2.4.41
+
+2 port(s) ouvert(s) sur 260096 combinaisons scannées.
+Temps total : 1m 12s (~3612 ports/s)
+Résultats exportés dans : scan_192_168_1_1_a_192_168_1_254_20260822_171500.csv
 ```
 
 ## Avertissement légal
